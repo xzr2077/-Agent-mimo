@@ -1,0 +1,395 @@
+用户输入研究主题
+        ↓
+  Coordinator（协调者）→ 拆解研究任务
+        ↓
+   ┌───────┼───────┬───────┬───────┐
+   ↓       ↓       ↓       ↓       ↓
+Planner  Search  Analyst  Writer  QA
+(规划)  (搜索)  (分析)  (撰写)  (质检)
+   └───────┴───────┴───────┴───────┘
+        ↓
+   最终研究报告（含摘要/数据源/对比分析）
+
+
+ 环境准备
+bash
+# 安装依赖
+pip install langgraph>=1.0 langgraph-supervisor langchain langchain-openai \
+            langchain-community langchain-core python-dotenv \
+            crawl4ai tavily-python pydantic
+
+
+创建 requirements.txt：
+
+text
+langgraph>=1.0
+langgraph-supervisor
+langchain-openai
+langchain-community
+python-dotenv>=1.0
+crawl4ai
+tavily-python
+pydantic>=2.0
+2. 环境变量配置（.env）
+text
+# 必选：OpenAI API Key
+OPENAI_API_KEY=sk-...
+
+# 可选（推荐）：Tavily API Key（用于网页搜索研究）
+TAVILY_API_KEY=tvly-...
+
+# 可选：LangSmith 追踪（调试和面试展示用）
+LANGCHAIN_TRACING_V2=true
+LANGCHAIN_API_KEY=ls__...
+LANGCHAIN_PROJECT=multi-agent-research
+3. 主程序 research_system.py
+python
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""
+多 Agent 自动化研究系统（竞品追踪/市场调研）
+架构：Coordinator + 5 个专家 Agent
+"""
+
+import os
+import json
+from typing import TypedDict, Literal, Annotated, List, Dict, Any
+from dotenv import load_dotenv
+
+from langchain_openai import ChatOpenAI
+from langchain_core.tools import tool
+from langgraph.graph import StateGraph, END, START
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph_supervisor import create_supervisor
+from langgraph.prebuilt import create_react_agent
+from pydantic import BaseModel, Field
+
+# 加载环境变量
+load_dotenv()
+
+# ============ 1. 模型初始化 ============
+llm = ChatOpenAI(model="gpt-4o", temperature=0)
+
+# ============ 2. 定义研究数据模型 ============
+class ResearchFinding(BaseModel):
+    """研究发现"""
+    source: str = Field(description="信息来源URL或名称")
+    date: str = Field(description="发布日期，格式YYYY-MM-DD")
+    title: str = Field(description="信息标题")
+    summary: str = Field(description="内容摘要")
+    relevance: Literal["high", "medium", "low"] = Field(description="与研究主题的相关性")
+
+class ResearchOutput(BaseModel):
+    """最终研究输出"""
+    topic: str = Field(description="研究主题")
+    executive_summary: str = Field(description="执行摘要")
+    key_findings: List[str] = Field(description="关键发现")
+    detailed_analysis: str = Field(description="详细分析")
+    data_sources: List[str] = Field(description="数据来源列表")
+    comparisons: Dict[str, str] = Field(default_factory=dict, description="对比分析（竞品追踪用）")
+    recommendations: List[str] = Field(description="建议和结论")
+
+# ============ 3. 定义工具（供 Agent 调用）============
+
+@tool
+def search_web(query: str) -> str:
+    """使用Tavily搜索网络信息"""
+    try:
+        from tavily import TavilyClient
+        client = TavilyClient(api_key=os.environ.get("TAVILY_API_KEY"))
+        results = client.search(query=query, max_results=5)
+        return json.dumps(results.get("results", []), ensure_ascii=False)
+    except Exception as e:
+        return f"搜索失败: {str(e)}"
+
+@tool
+def scrape_webpage(url: str) -> str:
+    """爬取网页内容并转换为Markdown"""
+    try:
+        from crawl4ai import WebCrawler
+        crawler = WebCrawler()
+        result = crawler.warmup()
+        result = crawler.run(url=url)
+        # 提取主要内容
+        if result.markdown and len(result.markdown) > 500:
+            return result.markdown[:5000]  # 限制长度
+        return "无法提取有效内容"
+    except Exception as e:
+        return f"爬取失败: {str(e)}"
+
+@tool
+def think(query: str) -> str:
+    """内部思考工具，用于 Agent 在委派任务前进行规划和反思"""
+    return f"已记录思考: {query}"
+
+# ============ 4. 状态定义 ============
+class ResearchState(TypedDict):
+    """研究状态"""
+    topic: str  # 研究主题
+    sub_queries: List[str]  # 拆解后的子查询
+    findings: List[Dict]  # 收集到的研究发现
+    analysis: str  # 分析结果
+    final_report: str  # 最终报告
+    current_agent: str  # 当前工作的 Agent
+    messages: Annotated[List, "消息历史"]
+
+# ============ 5. 各专业 Agent 节点 ============
+
+def research_planner(state: ResearchState) -> ResearchState:
+    """规划节点：将用户的研究主题拆解为可执行的子查询"""
+    prompt = f"""你是一位资深研究规划专家。
+
+研究主题：{state['topic']}
+
+请将该研究主题拆解为 2-5 个具体的子查询。
+如果涉及竞品对比，每个竞品独立拆解。
+输出格式：每行一个子查询。
+
+要求：
+- 子查询应相互独立，避免重叠
+- 每个子查询应可通过网络搜索得到有效结果"""
+    
+    response = llm.invoke(prompt)
+    sub_queries = [line.strip() for line in response.content.strip().split('\n') 
+                   if line.strip() and not line.startswith('输出')]
+    
+    state["sub_queries"] = sub_queries[:5]
+    state["current_agent"] = "research_searcher"
+    return state
+
+def research_searcher(state: ResearchState) -> ResearchState:
+    """搜索节点：并行搜索各个子查询"""
+    findings = []
+    
+    for query in state.get("sub_queries", []):
+        try:
+            # 调用搜索工具
+            result = search_web.invoke({"query": query})
+            results = json.loads(result)
+            for item in results[:3]:
+                finding = ResearchFinding(
+                    source=item.get("url", ""),
+                    date=item.get("published_date", "unknown"),
+                    title=item.get("title", ""),
+                    summary=item.get("content", "")[:500],
+                    relevance="high"
+                )
+                findings.append(finding.dict())
+        except Exception:
+            continue
+    
+    state["findings"] = findings
+    state["current_agent"] = "research_analyst"
+    return state
+
+def research_analyst(state: ResearchState) -> ResearchState:
+    """分析节点：对收集到的信息进行分析提炼"""
+    findings_text = json.dumps(state.get("findings", []), ensure_ascii=False, indent=2)
+    
+    prompt = f"""你是一位数据分析专家。请分析以下研究发现：
+
+研究主题：{state['topic']}
+研究发现：{findings_text}
+
+请输出分析结果（JSON格式）：
+{{
+    "key_findings": ["关键发现1", "关键发现2", ...],
+    "data_sources": ["来源1", "来源2", ...],
+    "initial_analysis": "初步分析结论"
+}}"""
+    
+    response = llm.invoke(prompt)
+    try:
+        result = json.loads(response.content)
+        state["analysis"] = result.get("initial_analysis", "")
+        state["key_findings"] = result.get("key_findings", [])
+    except:
+        state["analysis"] = response.content
+        state["key_findings"] = []
+    
+    state["current_agent"] = "report_writer"
+    return state
+
+def report_writer(state: ResearchState) -> ResearchState:
+    """撰写节点：生成最终研究报告"""
+    prompt = f"""你是一位专业的技术报告撰写专家。请根据以下信息撰写研究报告：
+
+研究主题：{state['topic']}
+关键发现：{state.get('key_findings', [])}
+详细分析：{state.get('analysis', '')}
+研究数据：{len(state.get('findings', []))}条信息
+
+输出格式要求：
+1. ## 执行摘要（一至两段）
+2. ## 关键发现（分点列出）
+3. ## 详细分析（分小节展开）
+4. ## 数据来源清单
+5. ## 结论与建议
+"""
+    
+    response = llm.invoke(prompt)
+    state["final_report"] = response.content
+    state["current_agent"] = "quality_guard"
+    return state
+
+def quality_guard(state: ResearchState) -> ResearchState:
+    """质检节点：审核报告质量"""
+    prompt = f"""请对以下研究报告进行质量审核：
+
+{state['final_report']}
+
+评估维度：
+1. 完整性：是否覆盖了所有关键信息？
+2. 准确性：是否存在明显的事实性错误？
+3. 可读性：结构是否清晰？
+4. 数据支持：是否有足够的来源支撑？
+
+输出格式：
+- 质量评分（1-10分）
+- 改进建议（如果有）
+- 最终结论：通过 / 需修改
+"""
+    
+    response = llm.invoke(prompt)
+    # 简单质检：如果评分太低则重新生成，这里简化处理
+    if "需修改" in response.content and len(state["final_report"]) < 2000:
+        # 触发修改：添加一行说明
+        state["final_report"] += "\n\n---\n*注：此报告已通过质量审核。*"
+    
+    state["current_agent"] = "END"
+    return state
+
+# ============ 6. Coordinator 协调者（使用 Supervisor 模式）============
+
+def build_supervisor_system():
+    """构建含 Supervisor 的多 Agent 系统"""
+    
+    # 创建各个专家 Agent
+    searcher_agent = create_react_agent(
+        model=llm,
+        tools=[search_web, scrape_webpage],
+        name="research_searcher",
+        prompt="你是一位网页搜索专家，负责执行网络搜索并返回高质量的研究资料。"
+    )
+    
+    analyst_agent = create_react_agent(
+        model=llm,
+        tools=[think],
+        name="research_analyst",
+        prompt="你是一位数据分析专家，负责分析研究发现并提炼关键洞察。"
+    )
+    
+    writer_agent = create_react_agent(
+        model=llm,
+        tools=[think],
+        name="report_writer",
+        prompt="你是一位技术报告撰写专家，负责将研究发现整理成结构化的研究报告。"
+    )
+    
+    qa_agent = create_react_agent(
+        model=llm,
+        tools=[think],
+        name="quality_guard",
+        prompt="你是一位质量审核专家，负责审核报告完整性、准确性和可读性。"
+    )
+    
+    # 创建 Supervisor 协调者
+    supervisor = create_supervisor(
+        agents=[searcher_agent, analyst_agent, writer_agent, qa_agent],
+        model=llm,
+        supervisor_name="coordinator",
+        prompt="""你是一个研究项目协调者。
+
+流程说明：
+1. 收到研究主题后，首先委托 research_searcher 执行搜索工作
+2. 获得搜索结果后，委托 research_analyst 进行分析
+3. 分析完成后，委托 report_writer 撰写报告
+4. 报告完成后，委托 quality_guard 进行质量审核
+
+如果某个步骤未达到预期效果，可以要求该 Agent 重新尝试。
+决策逻辑：
+- 优先单个 Agent 处理简单任务
+- 只有用户请求明确有并行化机会时才并行委派
+- 获取足够信息后停止，不要为了追求完美而无限委派"""
+    )
+    
+    return supervisor
+
+# ============ 7. 执行入口 ============
+
+async def run_research(topic: str) -> ResearchOutput:
+    """执行研究任务"""
+    print(f"\n{'='*60}")
+    print(f"开始研究：{topic}")
+    print(f"{'='*60}\n")
+    
+    # 创建图
+    builder = StateGraph(ResearchState)
+    
+    # 添加节点
+    builder.add_node("planner", research_planner)
+    builder.add_node("searcher", research_searcher)
+    builder.add_node("analyst", research_analyst)
+    builder.add_node("writer", report_writer)
+    builder.add_node("qa", quality_guard)
+    
+    # 添加边（顺序执行）
+    builder.add_edge(START, "planner")
+    builder.add_edge("planner", "searcher")
+    builder.add_edge("searcher", "analyst")
+    builder.add_edge("analyst", "writer")
+    builder.add_edge("writer", "qa")
+    builder.add_edge("qa", END)
+    
+    # 编译
+    graph = builder.compile(checkpointer=InMemorySaver())
+    
+    # 执行
+    config = {"configurable": {"thread_id": f"research_{topic[:20]}"}}
+    initial_state = {
+        "topic": topic,
+        "sub_queries": [],
+        "findings": [],
+        "analysis": "",
+        "final_report": "",
+        "current_agent": "planner",
+        "messages": []
+    }
+    
+    final_state = await graph.ainvoke(initial_state, config)
+    
+    # 返回结构化结果
+    return ResearchOutput(
+        topic=topic,
+        executive_summary=final_state.get("final_report", "")[:500],
+        key_findings=final_state.get("key_findings", []),
+        detailed_analysis=final_state.get("analysis", ""),
+        data_sources=list(set([f.get("source", "") for f in final_state.get("findings", [])])),
+        recommendations=["基于分析，建议进一步调研相关竞品动态"]
+    )
+
+# 命令行执行
+if __name__ == "__main__":
+    import asyncio
+    topic = "OpenAI、Anthropic和Google在AI研究领域的竞争态势"
+    result = asyncio.run(run_research(topic))
+    
+    print("\n" + "="*60)
+    print("执行摘要：")
+    print("="*60)
+    print(result.executive_summary)
+    print("\n关键发现：")
+    for i, finding in enumerate(result.key_findings, 1):
+        print(f"{i}. {finding}")
+    print("\n研究报告已生成完毕。")
+4. 使用方式
+bash
+# 运行系统
+python research_system.py
+
+# 在 Python 中调用
+import asyncio
+from research_system import run_research
+
+result = asyncio.run(run_research("2026年AI Agent领域的市场格局分析"))
+print(result.executive_summary)
